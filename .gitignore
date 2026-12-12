@@ -25,6 +25,8 @@ build/
 *.log
 .opencode/
 .claude/
+.superpowers/
+.ui/
 CLAUDE.local.md
 **/AGENTS.md
 docs/bug_hunts/
