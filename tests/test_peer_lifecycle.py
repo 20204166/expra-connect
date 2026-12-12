@@ -17,11 +17,13 @@ from expra_connect.identity import NodeId, NodeIdentity, node_identity_fingerpri
 from expra_connect.nodes.registry import TrustState
 from expra_connect.pairing.manager import (
     IdentityConflict,
+    PairingConflict,
     PeerGrant,
     RelationshipState,
     RepairNotRequired,
     RepairRequired,
 )
+from expra_connect.pairing.models import PairingTransaction
 from expra_connect.remote.provider import AuthenticatedNodeProvider
 from expra_connect.remote.wire_protocol import (
     PairingRequest,
@@ -376,6 +378,29 @@ class PeerLifecycleTests(unittest.TestCase):
             finally:
                 nodes.close()
 
+    def test_successful_repair_clears_a_revoked_registry_tombstone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            nodes = _Pair(directory)
+            try:
+                nodes.observe()
+                nodes.first.pair_peer(nodes.peer)
+                assert nodes.first.pairing is not None
+                assert nodes.second.pairing is not None
+                nodes.second.pairing.revoke_grant(nodes.first_id)
+                nodes.first.pairing.mark_auth_failure(nodes.peer)
+                registry = nodes.first.registry
+                assert registry is not None
+                registry.observe(nodes.peer, frozenset())
+                registry.revoke(nodes.peer)
+
+                nodes.first.repair_peer(nodes.peer)
+
+                record = registry.record(nodes.peer)
+                assert record is not None
+                self.assertIs(record.trust, TrustState.AUTHORIZED)
+            finally:
+                nodes.close()
+
     def test_incompatible_candidate_cannot_pair(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             nodes = _Pair(directory)
@@ -490,6 +515,164 @@ class PeerLifecycleTests(unittest.TestCase):
                 self.assertFalse(nodes.first.pairing.pending)
                 self.assertNotIn(nodes.first_id, nodes.second.pairing.grants)
                 self.assertFalse(nodes.second.pairing.pending)
+            finally:
+                nodes.close()
+
+    def test_local_revoke_during_confirm_does_not_restore_outbound_trust(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            nodes = _Pair(directory)
+            try:
+                nodes.observe()
+                registry = nodes.first.registry
+                assert registry is not None
+                registry.observe(nodes.peer, frozenset())
+                entered_confirm = threading.Event()
+                release_confirm = threading.Event()
+                revoke_done = threading.Event()
+                pair_errors: list[Exception] = []
+                revoke_errors: list[Exception] = []
+                real_confirm = AuthenticatedNodeProvider.confirm_pairing
+
+                def pair_peer() -> None:
+                    try:
+                        nodes.first.pair_peer(nodes.peer)
+                    except Exception as error:  # noqa: BLE001 - report thread failures.
+                        pair_errors.append(error)
+
+                def revoke_peer() -> None:
+                    try:
+                        nodes.first.revoke_peer(nodes.peer)
+                    except Exception as error:  # noqa: BLE001 - report thread failures.
+                        revoke_errors.append(error)
+                    finally:
+                        revoke_done.set()
+
+                def paused_confirm(
+                    transaction: PairingTransaction,
+                    cancel_event: threading.Event | None = None,
+                ) -> bool:
+                    entered_confirm.set()
+                    if not release_confirm.wait(2.0):
+                        raise TimeoutError("test did not release confirm")
+                    return real_confirm(transaction, cancel_event=cancel_event)
+
+                with patch.object(
+                    AuthenticatedNodeProvider,
+                    "confirm_pairing",
+                    new=paused_confirm,
+                ):
+                    pair_thread = threading.Thread(target=pair_peer)
+                    revoke_thread = threading.Thread(target=revoke_peer)
+                    try:
+                        pair_thread.start()
+                        self.assertTrue(
+                            entered_confirm.wait(1.0),
+                            f"pair did not reach confirm: {pair_errors!r}",
+                        )
+                        revoke_thread.start()
+                        self.assertTrue(
+                            revoke_done.wait(1.0),
+                            "local revoke blocked during pairing network I/O",
+                        )
+                    finally:
+                        release_confirm.set()
+                        if pair_thread.ident is not None:
+                            pair_thread.join(2.0)
+                        if revoke_thread.ident is not None:
+                            revoke_thread.join(2.0)
+
+                self.assertFalse(pair_thread.is_alive())
+                self.assertFalse(revoke_thread.is_alive())
+                self.assertEqual(revoke_errors, [])
+                self.assertEqual(len(pair_errors), 1)
+                self.assertIsInstance(pair_errors[0], PairingConflict)
+                assert nodes.first.pairing is not None
+                self.assertIsNone(nodes.first.pairing.get_trusted(nodes.peer))
+                record = registry.record(nodes.peer)
+                assert record is not None
+                self.assertIs(record.trust, TrustState.REVOKED)
+            finally:
+                nodes.close()
+
+    def test_local_revoke_during_failed_repair_does_not_restore_outbound_trust(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            nodes = _Pair(directory)
+            try:
+                nodes.observe()
+                nodes.first.pair_peer(nodes.peer)
+                assert nodes.first.pairing is not None
+                assert nodes.second.pairing is not None
+                nodes.second.pairing.revoke_grant(nodes.first_id)
+                nodes.first.pairing.mark_auth_failure(nodes.peer)
+                registry = nodes.first.registry
+                assert registry is not None
+                registry.observe(nodes.peer, frozenset())
+                entered_confirm = threading.Event()
+                release_confirm = threading.Event()
+                revoke_done = threading.Event()
+                repair_errors: list[Exception] = []
+                revoke_errors: list[Exception] = []
+
+                def repair_peer() -> None:
+                    try:
+                        nodes.first.repair_peer(nodes.peer)
+                    except Exception as error:  # noqa: BLE001 - report thread failures.
+                        repair_errors.append(error)
+
+                def revoke_peer() -> None:
+                    try:
+                        nodes.first.revoke_peer(nodes.peer)
+                    except Exception as error:  # noqa: BLE001 - report thread failures.
+                        revoke_errors.append(error)
+                    finally:
+                        revoke_done.set()
+
+                def paused_confirm(
+                    _transaction: PairingTransaction,
+                    cancel_event: threading.Event | None = None,
+                ) -> bool:
+                    _ = cancel_event
+                    entered_confirm.set()
+                    if not release_confirm.wait(2.0):
+                        raise TimeoutError("test did not release failed confirm")
+                    return False
+
+                with patch.object(
+                    AuthenticatedNodeProvider,
+                    "confirm_pairing",
+                    new=paused_confirm,
+                ):
+                    repair_thread = threading.Thread(target=repair_peer)
+                    revoke_thread = threading.Thread(target=revoke_peer)
+                    try:
+                        repair_thread.start()
+                        self.assertTrue(
+                            entered_confirm.wait(1.0),
+                            f"repair did not reach confirm: {repair_errors!r}",
+                        )
+                        revoke_thread.start()
+                        self.assertTrue(
+                            revoke_done.wait(1.0),
+                            "local revoke blocked during repair network I/O",
+                        )
+                    finally:
+                        release_confirm.set()
+                        if repair_thread.ident is not None:
+                            repair_thread.join(2.0)
+                        if revoke_thread.ident is not None:
+                            revoke_thread.join(2.0)
+
+                self.assertFalse(repair_thread.is_alive())
+                self.assertFalse(revoke_thread.is_alive())
+                self.assertEqual(revoke_errors, [])
+                self.assertEqual(len(repair_errors), 1)
+                assert nodes.first.pairing is not None
+                self.assertIsNone(nodes.first.pairing.get_trusted(nodes.peer))
+                record = registry.record(nodes.peer)
+                assert record is not None
+                self.assertIs(record.trust, TrustState.REVOKED)
             finally:
                 nodes.close()
 
@@ -665,6 +848,49 @@ class TargetPairRequestTests(unittest.TestCase):
         response = self.runtime._handle_pairing_request(self._request("pair"))
         self.assertFalse(response["approved"])
         self.assertEqual(response["outcome"], "denied")
+
+    def test_revoke_during_inbound_request_callback_does_not_create_pending_pairing(
+        self,
+    ) -> None:
+        callback_entered = threading.Event()
+        release_callback = threading.Event()
+
+        def approve(_request: PairingRequest) -> bool:
+            callback_entered.set()
+            if not release_callback.wait(2.0):
+                raise TimeoutError("test did not release pairing callback")
+            return True
+
+        self.runtime.config = replace(self.runtime.config, on_pairing_request=approve)
+        assert self.runtime.pairing is not None
+        self.runtime.pairing.grants.clear()
+        request = self._request("pair", secret="c" * 64)
+        responses: list[dict[str, object]] = []
+        errors: list[Exception] = []
+
+        def handle_request() -> None:
+            try:
+                responses.append(self.runtime._handle_pairing_request(request))
+            except Exception as error:  # noqa: BLE001 - report thread failures.
+                errors.append(error)
+
+        thread = threading.Thread(target=handle_request)
+        try:
+            thread.start()
+            self.assertTrue(callback_entered.wait(1.0))
+            self.runtime.revoke_peer(self.caller.node_id)
+        finally:
+            release_callback.set()
+            if thread.ident is not None:
+                thread.join(2.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(responses), 1)
+        self.assertFalse(responses[0]["approved"])
+        assert self.runtime.pairing is not None
+        self.assertIsNone(self.runtime.pairing.find_pending_for(self.caller.node_id))
+        self.assertFalse(self.runtime._pending_permissions)
         assert self.runtime.pairing is not None
         self.assertFalse(self.runtime.pairing.pending)
 

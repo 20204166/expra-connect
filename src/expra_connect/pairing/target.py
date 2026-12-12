@@ -21,35 +21,38 @@ def handle_pairing_request(runtime: Any, request: PairingRequest) -> dict[str, A
     if not pairing_lock.acquire(blocking=False):
         return {"approved": False, "outcome": "already_pending"}
     try:
-        return _handle_pairing_request_locked(runtime, request)
+        peer_id = request.caller_node_id
+        with runtime._trust_transitions.operation(peer_id) as revision:
+            return _handle_pairing_request_locked(runtime, request, revision)
     finally:
         pairing_lock.release()
 
 
 def _handle_pairing_request_locked(
-    runtime: Any, request: PairingRequest
+    runtime: Any, request: PairingRequest, revision: int
 ) -> dict[str, Any]:
     pairing = runtime._require_pairing()
     caller = request.caller_node_id
-    if caller == runtime.identity.node_id:
-        return {"approved": False, "outcome": "denied"}
-    existing_grant = pairing.get_grant(caller)
-    if existing_grant is not None:
-        if not grant_root_continuous(
-            existing_grant,
-            root_public_key=request.root_public_key,
-            transport_generation=request.transport_generation,
-            transport_fingerprint=request.transport_fingerprint,
-            transport_proof=request.transport_proof,
-        ):
-            return {"approved": False, "outcome": "identity_conflict"}
-        if request.intent != "repair":
-            return {"approved": False, "outcome": "already_paired"}
-    duplicate = pairing.find_pending_for(caller, direction="inbound")
-    if duplicate is not None:
-        if duplicate.secret == request.proposed_secret:
-            return pairing_response(runtime, duplicate)
-        return {"approved": False, "outcome": "already_pending"}
+    with runtime._trust_transitions.local():
+        if caller == runtime.identity.node_id:
+            return {"approved": False, "outcome": "denied"}
+        existing_grant = pairing.get_grant(caller)
+        if existing_grant is not None:
+            if not grant_root_continuous(
+                existing_grant,
+                root_public_key=request.root_public_key,
+                transport_generation=request.transport_generation,
+                transport_fingerprint=request.transport_fingerprint,
+                transport_proof=request.transport_proof,
+            ):
+                return {"approved": False, "outcome": "identity_conflict"}
+            if request.intent != "repair":
+                return {"approved": False, "outcome": "already_paired"}
+        duplicate = pairing.find_pending_for(caller, direction="inbound")
+        if duplicate is not None:
+            if duplicate.secret == request.proposed_secret:
+                return pairing_response(runtime, duplicate)
+            return {"approved": False, "outcome": "already_pending"}
     callback = runtime.config.on_pairing_request
     try:
         approved = callback is not None and callback(request) is True
@@ -57,28 +60,35 @@ def _handle_pairing_request_locked(
         approved = False
     if not approved:
         return {"approved": False, "outcome": "denied"}
-    try:
-        pending = pairing.begin(
-            caller,
-            secret=request.proposed_secret,
-            identity_fingerprint=request.identity_fingerprint,
-            transport_fingerprint=request.transport_fingerprint,
-            root_public_key=request.root_public_key,
-            transport_generation=request.transport_generation,
-            transport_proof=request.transport_proof,
-            direction="inbound",
-            intent=request.intent,
+    with runtime._trust_transitions.local():
+        if (
+            not runtime._trust_transitions.is_current(caller, revision)
+            or pairing.get_grant(caller) != existing_grant
+            or pairing.find_pending_for(caller, direction="inbound") is not None
+        ):
+            return {"approved": False, "outcome": "denied"}
+        try:
+            pending = pairing.begin(
+                caller,
+                secret=request.proposed_secret,
+                identity_fingerprint=request.identity_fingerprint,
+                transport_fingerprint=request.transport_fingerprint,
+                root_public_key=request.root_public_key,
+                transport_generation=request.transport_generation,
+                transport_proof=request.transport_proof,
+                direction="inbound",
+                intent=request.intent,
+            )
+        except PairingBusy:
+            return {"approved": False, "outcome": "already_pending"}
+        runtime._pending_permissions[pending.transaction_id] = frozenset(
+            permission.value for permission in request.permissions
         )
-    except PairingBusy:
-        return {"approved": False, "outcome": "already_pending"}
-    runtime._pending_permissions[pending.transaction_id] = frozenset(
-        permission.value for permission in request.permissions
-    )
-    if not runtime._save_persisted_state():
-        pairing.abort(pending.transaction_id)
-        runtime._pending_permissions.pop(pending.transaction_id, None)
-        return {"approved": False, "outcome": "persistence_failed"}
-    return pairing_response(runtime, pending)
+        if not runtime._save_trust_state():
+            pairing.abort(pending.transaction_id)
+            runtime._pending_permissions.pop(pending.transaction_id, None)
+            return {"approved": False, "outcome": "persistence_failed"}
+        return pairing_response(runtime, pending)
 
 
 def pairing_response(runtime: Any, pending: PendingPairing) -> dict[str, Any]:

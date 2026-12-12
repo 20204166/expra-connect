@@ -293,6 +293,21 @@ class ConnectionManagerTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual(manager.connection_generation(self.peer), 1)
 
+    def test_existing_provider_is_not_returned_after_canonical_trust_is_revoked(
+        self,
+    ) -> None:
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+        )
+        manager._providers[self.peer] = cast(AuthenticatedNodeProvider, object())
+        self.pairing.revoke(self.peer)
+
+        with self.assertRaises(PermissionError):
+            manager.connect(self.peer)
+
     def test_reconnect_replaces_the_live_provider_and_advances_generation(self) -> None:
         providers: list[object] = []
 
@@ -661,6 +676,48 @@ class ConnectionManagerTests(unittest.TestCase):
         self.assertEqual(events, ["hello", "persist"])
         self.assertEqual(self.pairing.trusted[self.peer].transport_generation, 2)
         self.assertEqual(manager.providers, (self.peer,))
+
+    def test_local_revoke_during_transport_rotation_does_not_restore_outbound_trust(
+        self,
+    ) -> None:
+        identity, _ = self._replacement_candidate()
+        pairing = self.pairing
+        registry = self.registry
+        peer_id = self.peer
+
+        class RevokedDuringHelloProvider:
+            def hello(self) -> dict[str, object]:
+                pairing.revoke(peer_id)
+                registry.revoke(peer_id)
+                return {
+                    "capabilities": ["test.capability"],
+                    "transport_fingerprint": "replacement-fingerprint",
+                    "root_public_key": identity.root_public_key,
+                    "transport_generation": 2,
+                    "transport_proof": identity.sign_transport_proof(
+                        2, "replacement-fingerprint"
+                    ),
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=pairing,
+            registry=registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: RevokedDuringHelloProvider(),
+            persist=lambda: True,
+        )
+        with (
+            patch("expra_connect.connections.manager.TLSRemoteTransport"),
+            self.assertRaises((RemoteAuthError, PermissionError)),
+        ):
+            manager.connect(peer_id)
+
+        self.assertIsNone(pairing.get_trusted(peer_id))
+        record = registry.record(peer_id)
+        assert record is not None
+        self.assertEqual(record.trust.value, "revoked")
+        self.assertEqual(manager.providers, ())
 
     def test_same_pinned_connection_ignores_conflicting_optional_root(self) -> None:
         stored_identity = NodeIdentity.create(self.peer)

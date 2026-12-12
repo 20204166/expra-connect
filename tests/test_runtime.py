@@ -21,6 +21,7 @@ from expra_connect.nodes.registry import TrustState
 from expra_connect.observability import ObservabilityWatcher
 from expra_connect.pairing.manager import PeerGrant, TrustedPeer
 from expra_connect.pairing.models import PairingTransaction
+from expra_connect.persistence import YamlStateStore
 from expra_connect.remote.provider import AuthenticatedNodeProvider
 from expra_connect.remote.wire_protocol import (
     CapabilityElevationRequest,
@@ -1201,6 +1202,55 @@ class RuntimeClusterOperationTests(unittest.TestCase):
             self.assertNotIn(peer_id, runtime.pairing.grants)
             runtime.shutdown()
 
+    def test_trust_commit_is_independent_of_later_cluster_save_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = ConnectRuntime(
+                ConnectConfig(
+                    profile_dir=Path(directory),
+                    discovery_enabled=False,
+                    preferred_port=0,
+                    cluster_enabled=True,
+                )
+            )
+            self.addCleanup(runtime.shutdown)
+            runtime.start()
+            peer_id = NodeId("trust-cluster-peer")
+            transaction = runtime.begin_pairing(peer_id)
+            cluster_store = runtime._cluster_store
+            assert cluster_store is not None
+
+            with patch.object(
+                cluster_store,
+                "save",
+                side_effect=OSError("cluster store unavailable"),
+            ) as save_cluster:
+                grant = runtime.approve_pairing(
+                    transaction.transaction_id, frozenset({"read_state"})
+                )
+                save_cluster.assert_not_called()
+
+            self.assertEqual(grant.caller_id, peer_id)
+            assert runtime.pairing is not None
+            self.assertEqual(runtime.pairing.get_grant(peer_id), grant)
+
+            with (
+                patch.object(
+                    cluster_store,
+                    "save",
+                    side_effect=OSError("cluster store unavailable"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                runtime.assign_role(NodeId("worker"), ClusterRole.WORKER)
+
+            self.assertEqual(runtime.pairing.get_grant(peer_id), grant)
+            persisted = YamlStateStore(
+                Path(directory) / "trust.yaml", kind="trust"
+            ).load()
+            self.assertIn(
+                peer_id.value, {item["caller_id"] for item in persisted["grants"]}
+            )
+
     def test_inbound_pairing_approval_clears_a_revoked_registry_tombstone(
         self,
     ) -> None:
@@ -1295,6 +1345,63 @@ class RuntimeClusterOperationTests(unittest.TestCase):
             self.assertTrue(runtime._handle_pairing_control(control))
             self.assertIn(peer_id, runtime._service._grants)
             runtime.shutdown()
+
+    def test_pair_confirm_final_persist_failure_does_not_publish_grant(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = ConnectRuntime(
+                ConnectConfig(
+                    profile_dir=Path(directory),
+                    discovery_enabled=False,
+                    preferred_port=0,
+                    on_pairing_request=lambda _request: True,
+                )
+            )
+            self.addCleanup(runtime.shutdown)
+            runtime.start()
+            peer_id = NodeId("uncommitted-peer")
+            registry = runtime.registry
+            service = runtime._service
+            pairing = runtime.pairing
+            assert registry is not None
+            assert service is not None
+            assert pairing is not None
+            registry.observe(peer_id, frozenset())
+            registry.revoke(peer_id)
+
+            request = PairingRequest(
+                caller_node_id=peer_id,
+                identity_fingerprint="peer-identity",
+                transport_fingerprint="peer-transport",
+                proposed_secret="d" * 64,
+                permissions=frozenset({NodePermission.READ_STATE}),
+            )
+            response = runtime._handle_pairing_request(request)
+            self.assertTrue(response["approved"])
+            control = PairingControlRequest(
+                operation="pair_confirm",
+                transaction_id=response["transaction_id"],
+                caller_node_id=peer_id,
+                identity_fingerprint="peer-identity",
+                transport_fingerprint="peer-transport",
+                secret="d" * 64,
+                permissions=frozenset({NodePermission.READ_STATE}),
+                expires_at=response["expires_at"],
+            )
+
+            with patch.object(
+                runtime,
+                "_save_trust_state",
+                return_value=False,
+            ):
+                self.assertFalse(runtime._handle_pairing_control(control))
+
+            self.assertNotIn(peer_id, service._grants)
+            record = registry.record(peer_id)
+            assert record is not None
+            self.assertEqual(record.trust, TrustState.REVOKED)
+            self.assertNotIn(peer_id, pairing.grants)
+            self.assertIn(control.transaction_id, pairing.pending)
+            self.assertIn(control.transaction_id, runtime._pending_permissions)
 
     def test_two_runtime_tls_pairing_and_authenticated_hello(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1517,6 +1624,76 @@ class RuntimeClusterOperationTests(unittest.TestCase):
                 frozenset({NodePermission.REMOTE_MANAGEMENT.value}),
             )
             runtime.shutdown()
+
+    def test_local_revoke_during_elevation_callback_does_not_restore_inbound_grant(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            callback_entered = threading.Event()
+            release_callback = threading.Event()
+
+            def approve_elevation(_request: object) -> bool:
+                callback_entered.set()
+                if not release_callback.wait(2.0):
+                    raise TimeoutError("test did not release elevation callback")
+                return True
+
+            runtime = ConnectRuntime(
+                ConnectConfig(
+                    profile_dir=Path(directory),
+                    discovery_enabled=False,
+                    preferred_port=0,
+                    on_elevation_request=approve_elevation,
+                )
+            )
+            self.addCleanup(runtime.shutdown)
+            runtime.start()
+            pairing = runtime.pairing
+            service = runtime._service
+            assert pairing is not None
+            assert service is not None
+            peer_id = NodeId("racing-elevation-peer")
+            grant = PeerGrant(
+                caller_id=peer_id,
+                secret="f" * 64,
+                permissions=frozenset({NodePermission.READ_STATE.value}),
+                identity_fingerprint="identity",
+                transport_fingerprint="transport",
+            )
+            pairing.grants[peer_id] = grant
+            runtime._refresh_live_grants()
+            request = CapabilityElevationRequest(
+                caller_node_id=peer_id,
+                identity_fingerprint="identity",
+                transport_fingerprint="transport",
+                current_secret=grant.secret,
+                proposed_secret="e" * 64,
+                permissions=frozenset({NodePermission.REMOTE_MANAGEMENT}),
+            )
+            results: list[bool] = []
+            errors: list[Exception] = []
+
+            def elevate() -> None:
+                try:
+                    results.append(runtime._handle_elevation_request(request))
+                except Exception as error:  # noqa: BLE001 - report thread failures.
+                    errors.append(error)
+
+            thread = threading.Thread(target=elevate)
+            try:
+                thread.start()
+                self.assertTrue(callback_entered.wait(1.0))
+                runtime.revoke_peer(peer_id)
+            finally:
+                release_callback.set()
+                if thread.ident is not None:
+                    thread.join(2.0)
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(results, [False])
+            self.assertNotIn(peer_id, pairing.grants)
+            self.assertNotIn(peer_id, service._grants)
 
     def test_malformed_trust_state_is_structured_and_not_overwritten_on_shutdown(
         self,
@@ -1741,16 +1918,50 @@ class RuntimeClusterOperationTests(unittest.TestCase):
             runtime.sharing.register("demo.read_state", lambda _peer, _params: "ok")
             runtime.start()
             runtime.sharing.allow(peer_id, "demo.read_state")
+            transaction = runtime.begin_pairing(peer_id)
+            pending_permissions = frozenset({NodePermission.READ_STATE.value})
+            runtime._pending_permissions[transaction.transaction_id] = (
+                pending_permissions
+            )
 
             with (
-                patch.object(runtime, "_save_persisted_state", return_value=False),
+                patch.object(runtime, "_save_trust_state", return_value=False),
                 self.assertRaises(RuntimeError),
             ):
                 runtime.revoke_peer(peer_id)
 
             with self.assertRaises(PermissionError):
                 runtime.sharing.request(peer_id, "demo.read_state")
+            assert runtime.pairing is not None
+            self.assertIn(transaction.transaction_id, runtime.pairing.pending)
+            self.assertEqual(
+                runtime._pending_permissions[transaction.transaction_id],
+                pending_permissions,
+            )
             runtime.shutdown()
+
+    def test_revoke_clears_pending_permission_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = ConnectRuntime(
+                ConnectConfig(
+                    profile_dir=Path(directory),
+                    discovery_enabled=False,
+                    preferred_port=0,
+                )
+            )
+            runtime.start()
+            self.addCleanup(runtime.shutdown)
+            peer_id = NodeId("pending-sidecar-peer")
+            transaction = runtime.begin_pairing(peer_id)
+            runtime._pending_permissions[transaction.transaction_id] = frozenset(
+                {NodePermission.READ_STATE.value}
+            )
+
+            runtime.revoke_peer(peer_id)
+
+            assert runtime.pairing is not None
+            self.assertNotIn(transaction.transaction_id, runtime.pairing.pending)
+            self.assertNotIn(transaction.transaction_id, runtime._pending_permissions)
 
     def test_advertisement_uses_actual_listener_endpoint_and_tls_fingerprint(
         self,

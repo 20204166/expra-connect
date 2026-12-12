@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, MutableMapping
 from dataclasses import replace
 from threading import RLock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ..discovery.candidates import endpoint_rank
 from ..discovery.models import DiscoveredNodeCandidate, EndpointCandidate
@@ -32,6 +32,9 @@ from .state import ConnectionState, ConnectionStatus
 
 LOGGER = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from ..runtime.trust_transitions import TrustTransitionCoordinator
+
 
 class ConnectionManager:
     """Own outgoing providers and project connection state into ``NodeRegistry``."""
@@ -45,6 +48,7 @@ class ConnectionManager:
         candidates: MutableMapping[str, DiscoveredNodeCandidate],
         provider_factory: Callable[..., Any] = AuthenticatedNodeProvider,
         persist: Callable[[], bool] | None = None,
+        transitions: TrustTransitionCoordinator | None = None,
         on_route_attempt: Callable[[str, EndpointCandidate, str, str | None], None]
         | None = None,
         observer: ObservabilityWatcher | None = None,
@@ -56,6 +60,11 @@ class ConnectionManager:
         self._providers: dict[NodeId, AuthenticatedNodeProvider] = {}
         self._provider_factory = provider_factory
         self._persist = persist
+        if transitions is None:
+            from ..runtime.trust_transitions import TrustTransitionCoordinator
+
+            transitions = TrustTransitionCoordinator()
+        self._transitions = transitions
         self._on_route_attempt = on_route_attempt
         self._observer = observer
         self._generations: dict[NodeId, int] = {}
@@ -91,13 +100,27 @@ class ConnectionManager:
         return self.connect(peer_id)
 
     def connect(self, peer_id: NodeId) -> AuthenticatedNodeProvider:
+        with self._transitions.operation(peer_id) as revision:
+            return self._connect_with_revision(peer_id, revision)
+
+    def _connect_with_revision(
+        self, peer_id: NodeId, revision: int
+    ) -> AuthenticatedNodeProvider:
         with self._lock:
             existing = self._providers.get(peer_id)
-            if existing is not None:
-                return existing
             trusted = self._pairing.get_trusted(peer_id)
+            if trusted is None:
+                raise PermissionError("peer must be discovered and trusted first")
+            with self._transitions.local():
+                if (
+                    not self._transitions.is_current(peer_id, revision)
+                    or self._pairing.get_trusted(peer_id) != trusted
+                ):
+                    raise PermissionError("peer trust changed during connection")
+                if existing is not None:
+                    return existing
             candidate = self._candidates.get(peer_id.value)
-            if trusted is None or candidate is None or not candidate.compatible:
+            if candidate is None or not candidate.compatible:
                 raise PermissionError("peer must be discovered and trusted first")
             if not candidate.connectable:
                 raise ConnectionError("peer is not connectable")
@@ -195,12 +218,27 @@ class ConnectionManager:
                     hello = provider.hello()
                     self._validate_hello_generation(peer_id, trusted, candidate, hello)
                     capabilities = parse_hello_capabilities(hello)
-                    self._record_generation(peer_id, trusted, candidate)
-                    self._pairing.mark_auth_ok(peer_id)
+                    active_trusted = self._record_generation(
+                        peer_id, trusted, candidate, revision
+                    )
+                    with self._transitions.local():
+                        if (
+                            not self._transitions.is_current(peer_id, revision)
+                            or self._pairing.get_trusted(peer_id) != active_trusted
+                        ):
+                            raise RemoteAuthError(
+                                "peer trust changed during connection"
+                            )
+                        self._pairing.mark_auth_ok(peer_id)
                 except RemoteProtocolError as error:
                     self._finish_observation(observer, observation, error)
                     if isinstance(error, RemoteAuthError):
-                        self._pairing.mark_auth_failure(peer_id)
+                        with self._transitions.local():
+                            if (
+                                self._transitions.is_current(peer_id, revision)
+                                and self._pairing.get_trusted(peer_id) == trusted
+                            ):
+                                self._pairing.mark_auth_failure(peer_id)
                     self._report_route_attempt(
                         "connection", endpoint, "failed", str(error)
                     )
@@ -227,13 +265,21 @@ class ConnectionManager:
                     self._finish_observation(observer, observation, error)
                     raise
                 self._finish_observation(observer, observation)
-                self._registry.observe(peer_id, capabilities)
-                self._registry.promote(peer_id, permissions=capabilities)
-                self._providers[peer_id] = provider
-                self._set_state(peer_id, ConnectionState.online(now=time.time()))
-                self._mark_success(peer_id, endpoint)
-                self._report_route_attempt("connection", endpoint, "succeeded", None)
-                return cast(AuthenticatedNodeProvider, provider)
+                with self._transitions.local():
+                    if (
+                        not self._transitions.is_current(peer_id, revision)
+                        or self._pairing.get_trusted(peer_id) != active_trusted
+                    ):
+                        raise RemoteAuthError("peer trust changed during connection")
+                    self._registry.observe(peer_id, capabilities)
+                    self._registry.promote(peer_id, permissions=capabilities)
+                    self._providers[peer_id] = provider
+                    self._set_state(peer_id, ConnectionState.online(now=time.time()))
+                    self._mark_success(peer_id, endpoint)
+                    self._report_route_attempt(
+                        "connection", endpoint, "succeeded", None
+                    )
+                    return cast(AuthenticatedNodeProvider, provider)
             reason = str(errors[-1]) if errors else "all endpoint routes failed"
             self._providers.pop(peer_id, None)
             self._set_state(
@@ -346,10 +392,14 @@ class ConnectionManager:
             raise RemoteAuthError("transport continuity proof is invalid")
 
     def _record_generation(
-        self, peer_id: NodeId, trusted: Any, candidate: DiscoveredNodeCandidate
-    ) -> None:
+        self,
+        peer_id: NodeId,
+        trusted: Any,
+        candidate: DiscoveredNodeCandidate,
+        revision: int,
+    ) -> Any:
         if candidate.transport_fingerprint == trusted.transport_fingerprint:
-            return
+            return trusted
         updated = replace(
             trusted,
             transport_fingerprint=candidate.transport_fingerprint,
@@ -357,19 +407,26 @@ class ConnectionManager:
             transport_generation=candidate.transport_generation,
             transport_proof=candidate.transport_proof,
         )
-        self._pairing.trusted[peer_id] = updated
-        if self._persist is None:
-            return
-        try:
-            persisted = self._persist()
-        except Exception as error:
-            self._pairing.trusted[peer_id] = trusted
-            raise RemoteAuthError(
-                "transport generation was not durably persisted"
-            ) from error
-        if not persisted:
-            self._pairing.trusted[peer_id] = trusted
-            raise RemoteAuthError("transport generation was not durably persisted")
+        with self._transitions.local():
+            if (
+                not self._transitions.is_current(peer_id, revision)
+                or self._pairing.get_trusted(peer_id) != trusted
+            ):
+                raise RemoteAuthError("peer trust changed during connection")
+            self._pairing.trusted[peer_id] = updated
+            if self._persist is None:
+                return updated
+            try:
+                persisted = self._persist()
+            except Exception as error:
+                self._pairing.trusted[peer_id] = trusted
+                raise RemoteAuthError(
+                    "transport generation was not durably persisted"
+                ) from error
+            if not persisted:
+                self._pairing.trusted[peer_id] = trusted
+                raise RemoteAuthError("transport generation was not durably persisted")
+            return updated
 
     def disconnect(self, peer_id: NodeId, *, reason: str = "disconnected") -> None:
         with self._lock:

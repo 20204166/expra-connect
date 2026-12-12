@@ -3,11 +3,60 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..cluster import CapabilityGrant, Cluster, ClusterState
 from ..data.permissions import NodePermission
 from ..identity import NodeId
-from ..pairing.manager import PeerGrant, PendingPairing, TrustedPeer
+from ..pairing.manager import (
+    PairingManager,
+    PeerGrant,
+    PendingPairing,
+    TrustedPeer,
+)
+from ..persistence import migrate_state
+
+
+def trust_state_document(
+    pairing: PairingManager,
+    pending_permissions: Mapping[str, frozenset[str]],
+) -> dict[str, Any]:
+    """Build the versioned durable representation of directional trust state."""
+    return migrate_state(
+        "trust",
+        {
+            "schema_version": 2,
+            "grants": [peer_grant_to_json(item) for item in pairing.grants.values()],
+            "trusted": [
+                trusted_peer_to_json(item) for item in pairing.trusted.values()
+            ],
+            "pending": [
+                pending_pairing_to_json(
+                    item,
+                    pending_permissions.get(item.transaction_id, frozenset()),
+                )
+                for item in pairing.pending.values()
+            ],
+        },
+    )
+
+
+def cluster_state_from_runtime(
+    cluster: Cluster, capability_grants: Sequence[CapabilityGrant]
+) -> ClusterState:
+    """Map runtime-owned cluster state to its persisted snapshot model."""
+    return ClusterState(
+        local_node_id=cluster.local_id.value,
+        cluster_id=cluster.cluster_id,
+        role_assignments=tuple(cluster.assignments.values()),
+        coordinator_epoch=cluster.epoch,
+        active_invites=tuple(cluster._invites.values()),
+        join_admissions=tuple(cluster._join_admissions.values()),
+        used_invites=frozenset(cluster._used_invites),
+        promotion_epochs=cluster.promotion_epochs,
+        capability_grants=tuple(capability_grants),
+    )
 
 
 def peer_grant_to_json(grant: PeerGrant) -> dict[str, Any]:

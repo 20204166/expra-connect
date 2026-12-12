@@ -12,7 +12,6 @@ from typing_extensions import Self
 
 from ..cluster import (
     Cluster,
-    ClusterState,
     ClusterStore,
     FailoverCoordinator,
     RoleState,
@@ -56,7 +55,7 @@ from ..pairing.manager import (
     TrustedPeer,
 )
 from ..pairing.target import handle_pairing_request
-from ..persistence import StateDataError, YamlStateStore, migrate_state
+from ..persistence import StateDataError, YamlStateStore
 from ..remote.models import NodeStatus
 from ..remote.role_operations import RuntimeClusterOperations
 from ..remote.service import RemoteService
@@ -85,13 +84,13 @@ from .config import RuntimeState as RuntimeState  # noqa: PLC0414
 from .config import RuntimeStatus as RuntimeStatus  # noqa: PLC0414
 from .diagnostics import build_diagnostics, build_peer_diagnostics
 from .persistence import (
+    cluster_state_from_runtime,
     peer_grant_from_json,
-    peer_grant_to_json,
     pending_pairing_from_json,
-    pending_pairing_to_json,
+    trust_state_document,
     trusted_peer_from_json,
-    trusted_peer_to_json,
 )
+from .trust_transitions import TrustTransitionCoordinator
 
 LOGGER = logging.getLogger(__name__)
 
@@ -142,7 +141,7 @@ class ConnectRuntime(
         self._pending_permissions: dict[str, frozenset[str]] = {}
         self._profile_lock: ProfileLock | None = None
         self._lifecycle_lock = threading.RLock()
-        self._pairing_transition_lock = threading.Lock()
+        self._trust_transitions = TrustTransitionCoordinator()
         self._inbound_pairing_lock = threading.Lock()
         self._generation, self._status = 0, RuntimeStatus(RuntimeState.STOPPED)
 
@@ -248,11 +247,7 @@ class ConnectRuntime(
         pairing = self._network_pairing
         if pairing is None:
             raise RuntimeError("runtime must be started before pairing")
-        trusted = pairing.pair(
-            peer_id, permissions=permissions, cancel_event=cancel_event
-        )
-        self._project_registry_trust(peer_id)
-        return trusted
+        return pairing.pair(peer_id, permissions=permissions, cancel_event=cancel_event)
 
     def repair_peer(
         self,
@@ -295,7 +290,8 @@ class ConnectRuntime(
 
     def begin_pairing(self, peer_id: NodeId, **kwargs: Any) -> PendingPairing:
         pairing = self._require_pairing()
-        return pairing.begin(peer_id, **kwargs)
+        with self._trust_transitions.local():
+            return pairing.begin(peer_id, **kwargs)
 
     def approve_pairing(
         self, transaction_id: str, permissions: frozenset[str]
@@ -304,31 +300,47 @@ class ConnectRuntime(
         if not permissions <= allowed:
             raise ValueError("pairing approval permissions must be read-only")
         pairing = self._require_pairing()
-        snap = pairing.snapshot()
-        grant = pairing.approve(transaction_id, permissions)
-        if not self._save_persisted_state():
-            pairing.restore_snapshot(snap)
-            raise PersistenceError("pairing approval was not durably persisted")
-        self._project_registry_trust(grant.caller_id)
-        self._refresh_live_grants()
-        return grant
+        with self._trust_transitions.local():
+            snap = pairing.snapshot()
+            grant = pairing.approve(transaction_id, permissions)
+            if not self._save_trust_state():
+                pairing.restore_snapshot(snap)
+                raise PersistenceError("pairing approval was not durably persisted")
+            self._project_registry_trust(grant.caller_id)
+            self._refresh_live_grants()
+            return grant
 
     def revoke_peer(self, peer_id: NodeId, *, _refresh: bool = True) -> None:
         pairing = self._require_pairing()
-        snap = pairing.snapshot()
-        pairing.revoke(peer_id)
-        self._surface_registry.revoke_source(peer_id)
-        self._sharing.revoke_peer(peer_id)
-        if not self._save_persisted_state():
-            pairing.restore_snapshot(snap)
-            raise PersistenceError("peer revocation was not durably persisted")
-        if self._registry is not None and self._registry.record(peer_id) is not None:
-            self._registry.revoke(peer_id)
-        self._peers.pop(peer_id.value, None)
-        if self._connection_manager is not None:
-            self._connection_manager.disconnect(peer_id, reason="revoked")
-        if _refresh:
-            self._refresh_live_grants()
+        with self._trust_transitions.operation(peer_id):
+            with self._trust_transitions.local():
+                snap = pairing.snapshot()
+                pending_sidecar = {
+                    transaction_id: self._pending_permissions[transaction_id]
+                    for transaction_id, pending in snap.pending.items()
+                    if pending.peer_id == peer_id
+                    and transaction_id in self._pending_permissions
+                }
+                self._trust_transitions.invalidate(peer_id)
+                pairing.revoke(peer_id)
+                for transaction_id in pending_sidecar:
+                    self._pending_permissions.pop(transaction_id, None)
+                self._surface_registry.revoke_source(peer_id)
+                self._sharing.revoke_peer(peer_id)
+                if not self._save_trust_state():
+                    pairing.restore_snapshot(snap)
+                    self._pending_permissions.update(pending_sidecar)
+                    raise PersistenceError("peer revocation was not durably persisted")
+                if (
+                    self._registry is not None
+                    and self._registry.record(peer_id) is not None
+                ):
+                    self._registry.revoke(peer_id)
+                self._peers.pop(peer_id.value, None)
+                if _refresh:
+                    self._refresh_live_grants()
+            if self._connection_manager is not None:
+                self._connection_manager.disconnect(peer_id, reason="revoked")
 
     def _revoke_self(self, peer_id: NodeId) -> dict[str, Any]:
         self.revoke_peer(peer_id, _refresh=False)
@@ -476,7 +488,8 @@ class ConnectRuntime(
             pairing=self._pairing,
             registry=self._registry,
             candidates=self._peers,
-            persist=self._save_persisted_state,
+            persist=self._save_trust_state,
+            transitions=self._trust_transitions,
             on_route_attempt=self.config.on_route_attempt,
             observer=self._observer,
         )
@@ -594,7 +607,9 @@ class ConnectRuntime(
             transport_proof=self._transport_generations.current.proof,
             pairing=self._pairing,
             candidates=self._peers,
-            persist=self._save_persisted_state,
+            persist=self._save_trust_state,
+            transitions=self._trust_transitions,
+            on_commit=self._project_registry_trust,
             on_route_attempt=self.config.on_route_attempt,
         )
         bound_port = server.bound_port
@@ -735,7 +750,7 @@ class ConnectRuntime(
         return handle_pairing_request(self, request)
 
     def _handle_pairing_control(self, request: PairingControlRequest) -> bool:
-        with self._pairing_transition_lock:
+        with self._trust_transitions.local():
             return self._handle_pairing_control_locked(request)
 
     def _handle_pairing_control_locked(self, request: PairingControlRequest) -> bool:
@@ -758,55 +773,75 @@ class ConnectRuntime(
         ):
             return False
         if request.operation == "pair_abort":
+            snap = pairing.snapshot()
+            previous_permissions = self._pending_permissions.get(request.transaction_id)
             pairing.abort(request.transaction_id)
             self._pending_permissions.pop(request.transaction_id, None)
-            return self._save_persisted_state()
+            if self._save_trust_state():
+                return True
+            pairing.restore_snapshot(snap)
+            if previous_permissions is not None:
+                self._pending_permissions[request.transaction_id] = previous_permissions
+            return False
         if request.operation != "pair_confirm":
             return False
         snap = pairing.snapshot()
         try:
-            self.approve_pairing(request.transaction_id, expected_permissions)
-        except (PersistenceError, ValueError):
+            grant = pairing.approve(request.transaction_id, expected_permissions)
+        except ValueError:
             return False
         pairing.pending.pop(request.transaction_id, None)
         self._pending_permissions.pop(request.transaction_id, None)
-        if self._save_persisted_state():
-            return True
-        pairing.restore_snapshot(snap)
-        self._pending_permissions[request.transaction_id] = expected_permissions
-        self._save_persisted_state()
-        return False
+        if not self._save_trust_state():
+            pairing.restore_snapshot(snap)
+            self._pending_permissions[request.transaction_id] = expected_permissions
+            return False
+        self._project_registry_trust(grant.caller_id)
+        self._refresh_live_grants()
+        return True
 
     def _handle_elevation_request(self, request: CapabilityElevationRequest) -> bool:
         callback = self.config.on_elevation_request
         pairing = self._require_pairing()
-        grant = pairing.get_grant(request.caller_node_id)
-        if (
-            callback is None
-            or grant is None
-            or not hmac.compare_digest(grant.secret, request.current_secret)
-            or grant.identity_fingerprint != request.identity_fingerprint
-            or grant.transport_fingerprint != request.transport_fingerprint
-        ):
-            return False
-        if not callback(request):
-            return False
-        previous = grant
-        pairing.grants[request.caller_node_id] = PeerGrant(
-            caller_id=grant.caller_id,
-            secret=grant.secret,
-            permissions=frozenset(
-                permission.value for permission in request.permissions
-            ),
-            identity_fingerprint=grant.identity_fingerprint,
-            transport_fingerprint=grant.transport_fingerprint,
-        )
-        if not self._save_persisted_state():
-            pairing.grants[request.caller_node_id] = previous
-            return False
-        if self._service is not None:
-            self._service.update_grants(self._wire_grants())
-        return True
+        peer_id = request.caller_node_id
+        with self._trust_transitions.operation(peer_id) as revision:
+            with self._trust_transitions.local():
+                grant = pairing.get_grant(peer_id)
+                if (
+                    callback is None
+                    or grant is None
+                    or not hmac.compare_digest(grant.secret, request.current_secret)
+                    or grant.identity_fingerprint != request.identity_fingerprint
+                    or grant.transport_fingerprint != request.transport_fingerprint
+                ):
+                    return False
+            if not callback(request):
+                return False
+            with self._trust_transitions.local():
+                if (
+                    not self._trust_transitions.is_current(peer_id, revision)
+                    or pairing.get_grant(peer_id) != grant
+                ):
+                    return False
+                updated = PeerGrant(
+                    caller_id=grant.caller_id,
+                    secret=grant.secret,
+                    permissions=frozenset(
+                        permission.value for permission in request.permissions
+                    ),
+                    identity_fingerprint=grant.identity_fingerprint,
+                    transport_fingerprint=grant.transport_fingerprint,
+                    root_public_key=grant.root_public_key,
+                    transport_generation=grant.transport_generation,
+                    transport_proof=grant.transport_proof,
+                )
+                pairing.grants[peer_id] = updated
+                if not self._save_trust_state():
+                    pairing.grants[peer_id] = grant
+                    return False
+                if self._service is not None:
+                    self._service.update_grants(self._wire_grants())
+                return True
 
     def _handle_role_request(self, request: RemoteRequest) -> dict[str, Any]:
         from ..remote.role_operations import dispatch_role_request
@@ -836,12 +871,13 @@ class ConnectRuntime(
             if generation != self._generation or not self.started:
                 return
             discovery.expire_stale()
-            pairing = self._pairing
-            if pairing is not None and pairing.prune_expired():
-                expired = set(self._pending_permissions) - set(pairing.pending)
-                for transaction_id in expired:
-                    self._pending_permissions.pop(transaction_id, None)
-                self._save_persisted_state()
+            with self._trust_transitions.local():
+                pairing = self._pairing
+                if pairing is not None and pairing.prune_expired():
+                    expired = set(self._pending_permissions) - set(pairing.pending)
+                    for transaction_id in expired:
+                        self._pending_permissions.pop(transaction_id, None)
+                    self._save_trust_state()
 
     def _stop_expiry_worker(self) -> None:
         stop, thread = self._expiry_stop, self._expiry_thread
@@ -875,61 +911,43 @@ class ConnectRuntime(
         ):
             _stop_component(component, name)
 
-    def _save_persisted_state(self) -> bool:
+    def _save_trust_state(self) -> bool:
         if self._pairing is None or not self._persistence_ready:
             return False
-        saved = True
         try:
             YamlStateStore(self.config.profile_dir / "trust.yaml").save(
-                migrate_state(
-                    "trust",
-                    {
-                        "schema_version": 2,
-                        "grants": [
-                            peer_grant_to_json(item)
-                            for item in self._pairing.grants.values()
-                        ],
-                        "trusted": [
-                            trusted_peer_to_json(item)
-                            for item in self._pairing.trusted.values()
-                        ],
-                        "pending": [
-                            pending_pairing_to_json(
-                                item,
-                                self._pending_permissions.get(
-                                    item.transaction_id, frozenset()
-                                ),
-                            )
-                            for item in self._pairing.pending.values()
-                        ],
-                    },
-                )
+                trust_state_document(self._pairing, self._pending_permissions)
             )
         except (OSError, TypeError, ValueError) as error:
             LOGGER.warning("Could not persist connection trust state: %s", error)
-            saved = False
-        if self._cluster is not None:
-            try:
-                store = self._cluster_store or ClusterStore(
-                    self.config.profile_dir / "cluster.yaml"
+            return False
+        return True
+
+    def _save_cluster_state(self) -> bool:
+        if self._cluster is None:
+            return True
+        try:
+            store = self._cluster_store or ClusterStore(
+                self.config.profile_dir / "cluster.yaml"
+            )
+            store.save(
+                cluster_state_from_runtime(
+                    self._cluster, self._cluster_capability_grants
                 )
-                store.save(
-                    ClusterState(
-                        local_node_id=self._cluster.local_id.value,
-                        cluster_id=self._cluster.cluster_id,
-                        role_assignments=tuple(self._cluster.assignments.values()),
-                        coordinator_epoch=self._cluster.epoch,
-                        active_invites=tuple(self._cluster._invites.values()),
-                        join_admissions=tuple(self._cluster._join_admissions.values()),
-                        used_invites=frozenset(self._cluster._used_invites),
-                        promotion_epochs=self._cluster.promotion_epochs,
-                        capability_grants=self._cluster_capability_grants,
-                    )
-                )
-            except (OSError, TypeError, ValueError) as error:
-                LOGGER.warning("Could not persist cluster state: %s", error)
-                saved = False
-        return saved
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOGGER.warning("Could not persist cluster state: %s", error)
+            return False
+        return True
+
+    def _save_persisted_state(self) -> bool:
+        """Persist aggregate state for callers that own cluster mutations."""
+        if self._pairing is None or not self._persistence_ready:
+            return False
+        with self._trust_transitions.local():
+            trust_saved = self._save_trust_state()
+            cluster_saved = self._save_cluster_state()
+            return trust_saved and cluster_saved
 
     def _hydrate_registry_membership(self) -> None:
         if self._registry is None or self._cluster is None:
