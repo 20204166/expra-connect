@@ -26,6 +26,8 @@ topology state, not a transport state.
 | TLS generation lifecycle | `identity/transport_generation.py`, `transport/tls_material.py` | Manages generation continuity without changing `NodeId`; identity owns proof signing and verification |
 | Candidate discovery and expiry | `discovery/` | `models.py` owns candidate/endpoint values; `candidates.py` owns ranking/TTL, `network.py` owns lifecycle, and `backend.py` adapts Zeroconf |
 | Pairing, grants, trust, and revocation | `pairing/` | `manager.py` owns directional trust; `flow.py` and `target.py` own outbound and inbound pairing flows |
+| Trust-transition ordering and stale-work fencing | `runtime/trust_transitions.py` | Coordinates local commits and process-local per-peer revisions; it owns no trust or permission state |
+| Runtime trust/cluster state snapshots | `runtime/persistence.py` | Maps canonical runtime-owned state to versioned persistence models; `runtime/core.py` owns save timing and commit decisions |
 | TLS/HMAC request security | `transport/tls_material.py`, `remote/wire_protocol.py`, `remote/service.py` | Composes the authenticated server boundary |
 | Authenticated remote client operations | `remote/provider.py`, `remote/requests.py` | Exposes client operations while reusing shared request, surface, role, and transport mechanisms |
 | One-endpoint socket exchange | `transport/socket_transport.py` | Connects, pins TLS before sending, frames one request/response, and closes the socket |
@@ -58,6 +60,11 @@ structured surfaces (`surfaces/`) remain separate authorization domains.
 `runtime/core.py` is intentionally a composition root and lifecycle owner; the
 `runtime` package facade exports its supported runtime API. It does
 not implement a second discovery, transport, pairing, or capability system.
+`runtime/trust_transitions.py` synchronizes runtime-owned trust mutations and
+fences stale per-peer work. Approval callbacks and network I/O run outside its
+local commit lock; `PairingManager` remains the canonical directional trust
+owner, while registry, service ACL, and sharing state remain projections or
+independent owners.
 `identity/profile_state.py` owns exclusive runtime use of a profile and the paired
 NodeIdentity/DeviceIdentity load-or-create lifecycle. A nonblocking OS lock is
 held until runtime shutdown; a second process using the same profile fails

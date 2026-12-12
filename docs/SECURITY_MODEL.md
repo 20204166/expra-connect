@@ -16,6 +16,23 @@ Authorization is enforced by the target for every operation. Revoke is
 separate from ordinary connection detach. Private keys, HMAC secrets,
 invitation material, and fencing-token values are never logged.
 
+Runtime trust transitions are serialized only while local canonical state,
+durable trust state, and their projections are committed. Approval callbacks and
+network I/O run outside that lock. Per-peer process-local revisions fence stale
+pairing, repair, elevation, and authenticated transport-anchor work after a
+local revoke; these revisions are synchronization metadata, not persisted trust.
+Inbound `PeerGrant` authorization and outbound `TrustedPeer` trust remain
+independent.
+
+A trust-file save is the commit boundary for pairing changes and is independent
+of a later cluster-file save. If trust persistence fails during revoke, canonical
+pairing state and its pending-permission sidecars are restored, but ephemeral
+surface and capability-sharing grants remain cleared. Registry/candidate/
+connection projections are left unchanged, and the live service ACL remains
+aligned with the restored inbound grants. This is intentionally fail-closed
+partial rollback, not a full restoration of ephemeral grants. A failed inbound
+approval is not projected into the registry or live service ACL.
+
 The socket transport validates its endpoint configuration at construction. A
 certificate pin is rejected without TLS, and a `CERT_NONE` TLS context is
 rejected without a pin. TLS handshake and pin verification complete before any
