@@ -24,6 +24,17 @@ and one request/response exchange; route fallback, sessions, and credential
 rotation remain above it. Its timeout is one total request deadline, while
 cancellation is cooperative at explicit phase checks and receive polling.
 
+The pure identity-continuity evaluator classifies advertised NodeId, root, and
+transport-generation claims against stored anchors; it neither grants trust nor
+performs persistence. Each consumer retains its security boundary: pairing
+requires an exact stored-root match, discovery remains a non-authoritative route
+source, and the connection manager checks the authenticated hello before
+persisting a forward transport rotation. An unchanged pinned transport retains
+the existing TLS/HMAC behavior even when optional root metadata is absent or
+conflicts; this does not weaken pairing's root requirement.
+`node_identity_fingerprint()` is NodeId-derived and must not be interpreted as
+a device-root fingerprint.
+
 CapabilityShare is a generic, target-owned, read-only router. Pairing permits an
 authenticated request to reach capability authorization; it does not grant every
 registered capability. A capability must be explicitly allowed for that peer,
@@ -108,7 +119,10 @@ generated.
 Hardware evidence is non-authoritative and local-only. Diagnostics preserve the
 backward-compatible `hardware_hint_changed` boolean and also report whether
 evidence matched, changed, was unavailable, or was never recorded. Unavailable
-evidence does not rotate the root or reject authentication.
+evidence does not rotate the root or reject authentication. Applications can use
+`ConnectRuntime.device_identity` (`DeviceIdentityView`) for secret-free device
+identity display; `ConnectRuntime.identity` remains the unchanged compatibility
+and protocol surface.
 
 ## State Migration
 

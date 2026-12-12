@@ -35,6 +35,10 @@ from ..identity import (
     NodeIdentity,
     node_identity_fingerprint,
 )
+from ..identity.continuity import (
+    ContinuityStatus,
+    evaluate_identity_continuity,
+)
 from ..identity.device_identity import DeviceIdentityRuntimeMixin
 from ..identity.profile_state import ProfileLock, load_profile_identity
 from ..identity.transport_generation import (
@@ -50,7 +54,6 @@ from ..pairing.manager import (
     PendingPairing,
     RelationshipState,
     TrustedPeer,
-    candidate_transport_generation_allowed,
 )
 from ..pairing.target import handle_pairing_request
 from ..persistence import StateDataError, YamlStateStore, migrate_state
@@ -710,16 +713,23 @@ class ConnectRuntime(
             and candidate.identity_fingerprint != peer.identity_fingerprint
         ):
             return False
-        return (
+        if (
             peer.transport_fingerprint is None
             or candidate.transport_fingerprint == peer.transport_fingerprint
-            or candidate_transport_generation_allowed(
-                peer,
-                transport_fingerprint=candidate.transport_fingerprint,
-                transport_generation=candidate.transport_generation,
-                transport_proof=candidate.transport_proof,
-            )
+        ):
+            return True
+        decision = evaluate_identity_continuity(
+            peer_id=peer_id,
+            stored_root_public_key=peer.root_public_key,
+            stored_transport_fingerprint=peer.transport_fingerprint,
+            stored_transport_generation=peer.transport_generation,
+            candidate_node_id=peer_id,
+            candidate_root_public_key=candidate.root_public_key,
+            candidate_transport_fingerprint=candidate.transport_fingerprint,
+            candidate_transport_generation=candidate.transport_generation,
+            candidate_transport_proof=candidate.transport_proof,
         )
+        return decision.status is ContinuityStatus.VALID_ROTATION
 
     def _handle_pairing_request(self, request: PairingRequest) -> dict[str, Any]:
         return handle_pairing_request(self, request)

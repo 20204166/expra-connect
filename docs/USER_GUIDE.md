@@ -234,12 +234,22 @@ try:
     status = runtime.start()
     if status.state is not RuntimeState.STARTED:
         raise RuntimeError(f"Connect runtime did not start: {status}")
-    print(f"Target node ID: {runtime.identity.node_id.value}")
+    device_identity = runtime.device_identity
+    if device_identity is None:
+        raise RuntimeError("Device identity is unavailable")
+    print(f"Target node ID: {device_identity.node_id.value}")
     print("Keep the target alive while the initiator pairs and connects.")
     Event().wait()  # Keep the demo target alive; Ctrl+C still reaches finally.
 finally:
     runtime.shutdown()
 ```
+
+`runtime.device_identity` returns the secret-free `DeviceIdentityView`, intended
+for application display and status. It exposes the existing `NodeId`, the
+Ed25519-root fingerprint, creation time, and non-authoritative hardware-hint
+status, not private key material. `runtime.identity` remains unchanged for
+compatibility and protocol access; application code that only needs the public
+device identity should prefer the view.
 
 On the initiating side, wait for the desired discovered candidate, pair
 explicitly, then connect and call the granted capability:

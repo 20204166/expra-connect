@@ -319,8 +319,13 @@ class NetworkPairing:
     def _classify_candidate(
         self, peer_id: NodeId, candidate: DiscoveredNodeCandidate
     ) -> RelationshipState:
+        try:
+            candidate_node_id = NodeId(candidate.stable_id)
+        except ValueError:
+            return RelationshipState.IDENTITY_CONFLICT
         return self._pairing.classify_trusted_candidate(
             peer_id,
+            candidate_node_id=candidate_node_id,
             candidate_root_public_key=candidate.root_public_key,
             candidate_transport_fingerprint=candidate.transport_fingerprint,
             candidate_transport_generation=candidate.transport_generation,

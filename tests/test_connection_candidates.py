@@ -456,6 +456,275 @@ class ConnectionManagerTests(unittest.TestCase):
             [("192.168.1.2", "started"), ("192.168.1.2", "failed")],
         )
 
+    def test_invalid_rotation_proof_is_rejected_before_route_or_promotion(self) -> None:
+        identity, replacement = self._replacement_candidate()
+        self.candidates[self.peer.value] = replace(
+            replacement, transport_proof="not-a-proof"
+        )
+        provider_attempts: list[object] = []
+        persist_attempts: list[bool] = []
+
+        def build_provider(**kwargs: Any) -> object:
+            provider_attempts.append(kwargs)
+            return object()
+
+        def persist() -> bool:
+            persist_attempts.append(True)
+            return True
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=build_provider,
+            persist=persist,
+        )
+
+        with (
+            patch("expra_connect.connections.manager.TLSRemoteTransport") as transport,
+            self.assertRaises(RemoteAuthError),
+        ):
+            manager.connect(self.peer)
+
+        transport.assert_not_called()
+        self.assertEqual(provider_attempts, [])
+        self.assertEqual(persist_attempts, [])
+        self.assertEqual(manager.providers, ())
+        self.assertEqual(
+            self.pairing.trusted[self.peer].root_public_key, identity.root_public_key
+        )
+        record = self.registry.record(self.peer)
+        assert record is not None
+        self.assertEqual(record.capabilities, frozenset())
+
+    def test_conflicting_root_claim_rejects_changed_pin_before_route(self) -> None:
+        identity, replacement = self._replacement_candidate()
+        conflicting_identity = NodeIdentity.create(self.peer)
+        self.candidates[self.peer.value] = replace(
+            replacement,
+            root_public_key=conflicting_identity.root_public_key,
+            transport_proof=identity.sign_transport_proof(2, "replacement-fingerprint"),
+        )
+
+        class ConflictingProvider:
+            def hello(self) -> dict[str, object]:
+                return {
+                    "capabilities": [],
+                    "transport_fingerprint": "replacement-fingerprint",
+                    "root_public_key": conflicting_identity.root_public_key,
+                    "transport_generation": 2,
+                    "transport_proof": identity.sign_transport_proof(
+                        2, "replacement-fingerprint"
+                    ),
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: ConflictingProvider(),
+        )
+
+        with (
+            patch("expra_connect.connections.manager.TLSRemoteTransport") as transport,
+            self.assertRaises(RemoteAuthError),
+        ):
+            manager.connect(self.peer)
+
+        transport.assert_not_called()
+        self.assertEqual(manager.providers, ())
+        self.assertEqual(
+            self.pairing.trusted[self.peer].root_public_key, identity.root_public_key
+        )
+
+    def test_hello_transport_claim_must_match_route_before_persisting(self) -> None:
+        identity, _ = self._replacement_candidate()
+        previous = self.pairing.trusted[self.peer]
+        persist_attempts: list[bool] = []
+
+        def persist() -> bool:
+            persist_attempts.append(True)
+            return True
+
+        class MismatchedProvider:
+            def hello(self) -> dict[str, object]:
+                return {
+                    "capabilities": ["test.capability"],
+                    "transport_fingerprint": "different-route-fingerprint",
+                    "root_public_key": identity.root_public_key,
+                    "transport_generation": 2,
+                    "transport_proof": identity.sign_transport_proof(
+                        2, "replacement-fingerprint"
+                    ),
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: MismatchedProvider(),
+            persist=persist,
+        )
+        with (
+            patch("expra_connect.connections.manager.TLSRemoteTransport"),
+            self.assertRaises(RemoteAuthError),
+        ):
+            manager.connect(self.peer)
+
+        self.assertEqual(persist_attempts, [])
+        self.assertIs(self.pairing.trusted[self.peer], previous)
+        self.assertEqual(manager.providers, ())
+        record = self.registry.record(self.peer)
+        assert record is not None
+        self.assertEqual(record.capabilities, frozenset())
+
+    def test_hello_root_claim_is_checked_when_route_omits_root_metadata(self) -> None:
+        identity, replacement = self._replacement_candidate()
+        self.candidates[self.peer.value] = replace(
+            replacement,
+            root_public_key=None,
+        )
+        conflicting_identity = NodeIdentity.create(self.peer)
+        persist_attempts: list[bool] = []
+
+        def persist() -> bool:
+            persist_attempts.append(True)
+            return True
+
+        class ConflictingProvider:
+            def hello(self) -> dict[str, object]:
+                return {
+                    "capabilities": ["test.capability"],
+                    "transport_fingerprint": "replacement-fingerprint",
+                    "root_public_key": conflicting_identity.root_public_key,
+                    "transport_generation": 2,
+                    "transport_proof": identity.sign_transport_proof(
+                        2, "replacement-fingerprint"
+                    ),
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: ConflictingProvider(),
+            persist=persist,
+        )
+        with (
+            patch("expra_connect.connections.manager.TLSRemoteTransport"),
+            self.assertRaises(RemoteAuthError),
+        ):
+            manager.connect(self.peer)
+
+        self.assertEqual(persist_attempts, [])
+        self.assertEqual(manager.providers, ())
+        self.assertEqual(
+            self.pairing.trusted[self.peer].root_public_key, identity.root_public_key
+        )
+
+    def test_rotation_persists_only_after_authenticated_hello(self) -> None:
+        identity, _ = self._replacement_candidate()
+        events: list[str] = []
+
+        def persist() -> bool:
+            events.append("persist")
+            return True
+
+        class Provider:
+            def hello(self) -> dict[str, object]:
+                events.append("hello")
+                return {
+                    "capabilities": ["test.capability"],
+                    "transport_fingerprint": "replacement-fingerprint",
+                    "root_public_key": identity.root_public_key,
+                    "transport_generation": 2,
+                    "transport_proof": identity.sign_transport_proof(
+                        2, "replacement-fingerprint"
+                    ),
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: Provider(),
+            persist=persist,
+        )
+        with patch("expra_connect.connections.manager.TLSRemoteTransport"):
+            manager.connect(self.peer)
+
+        self.assertEqual(events, ["hello", "persist"])
+        self.assertEqual(self.pairing.trusted[self.peer].transport_generation, 2)
+        self.assertEqual(manager.providers, (self.peer,))
+
+    def test_same_pinned_connection_ignores_conflicting_optional_root(self) -> None:
+        stored_identity = NodeIdentity.create(self.peer)
+        claimed_identity = NodeIdentity.create(self.peer)
+        self.pairing.trusted[self.peer] = replace(
+            self.pairing.trusted[self.peer],
+            root_public_key=stored_identity.root_public_key,
+        )
+        self.candidates[self.peer.value] = replace(
+            self.candidates[self.peer.value],
+            root_public_key=claimed_identity.root_public_key,
+        )
+
+        class Provider:
+            def hello(self) -> dict[str, object]:
+                return {"capabilities": []}
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: Provider(),
+        )
+        with patch("expra_connect.connections.manager.TLSRemoteTransport"):
+            manager.connect(self.peer)
+
+        self.assertEqual(manager.providers, (self.peer,))
+        self.assertEqual(
+            self.pairing.trusted[self.peer].root_public_key,
+            stored_identity.root_public_key,
+        )
+
+    def test_unpinned_connection_preserves_legacy_hello_acceptance(self) -> None:
+        self.pairing.trusted[self.peer] = replace(
+            self.pairing.trusted[self.peer],
+            root_public_key=None,
+            transport_fingerprint=None,
+            transport_generation=None,
+            transport_proof=None,
+        )
+
+        class Provider:
+            def hello(self) -> dict[str, object]:
+                return {
+                    "capabilities": [],
+                    "transport_fingerprint": "fingerprint",
+                }
+
+        manager = ConnectionManager(
+            local_id=NodeId("local-node"),
+            pairing=self.pairing,
+            registry=self.registry,
+            candidates=self.candidates,
+            provider_factory=lambda **_: Provider(),
+        )
+        with patch("expra_connect.connections.manager.TLSRemoteTransport"):
+            manager.connect(self.peer)
+
+        self.assertEqual(manager.providers, (self.peer,))
+        self.assertEqual(
+            self.pairing.trusted[self.peer].transport_fingerprint, "fingerprint"
+        )
+
     def _replacement_candidate(self) -> tuple[NodeIdentity, DiscoveredNodeCandidate]:
         identity = NodeIdentity.create(self.peer)
         self.pairing.trusted[self.peer] = replace(

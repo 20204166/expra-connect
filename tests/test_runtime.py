@@ -981,6 +981,60 @@ class RuntimeClusterOperationTests(unittest.TestCase):
             self.assertEqual(runtime.peers, ())
             runtime.shutdown()
 
+    def test_discovery_keeps_same_pinned_route_with_conflicting_root_non_authoritative(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            events: list[tuple[str, object]] = []
+            runtime = ConnectRuntime(
+                ConnectConfig(
+                    profile_dir=Path(directory),
+                    discovery_enabled=False,
+                    preferred_port=0,
+                    on_discovery=lambda kind, payload: events.append((kind, payload)),
+                )
+            )
+            runtime.start()
+            assert runtime.pairing is not None
+            peer_id = NodeId("trusted-peer")
+            peer_identity = NodeIdentity.create(peer_id)
+            trusted = TrustedPeer(
+                peer_id=peer_id,
+                secret="a" * 64,
+                permissions=frozenset({"read_state"}),
+                identity_fingerprint=node_identity_fingerprint(peer_id),
+                transport_fingerprint="expected-fingerprint",
+                root_public_key=peer_identity.root_public_key,
+                transport_generation=1,
+            )
+            runtime.pairing.trusted[peer_id] = trusted
+            before = runtime.pairing.snapshot()
+            conflicting_identity = NodeIdentity.create(peer_id)
+            candidate = DiscoveredNodeCandidate(
+                stable_id=peer_id.value,
+                hostname="peer.local",
+                addresses=("192.168.1.8",),
+                port=27321,
+                service_name="trusted-peer._expra-peer._tcp.local.",
+                app_version="1.0",
+                protocol_version="1",
+                platform=None,
+                connectable=True,
+                compatible=True,
+                last_seen=1.0,
+                identity_fingerprint=node_identity_fingerprint(peer_id),
+                transport_fingerprint="expected-fingerprint",
+                root_public_key=conflicting_identity.root_public_key,
+            )
+
+            runtime._on_discovery(1, "candidate", candidate)
+
+            self.assertEqual(events, [("candidate", candidate)])
+            self.assertEqual(runtime.peers, (candidate,))
+            self.assertEqual(runtime.pairing.snapshot(), before)
+            self.assertIs(runtime.pairing.trusted[peer_id], trusted)
+            runtime.shutdown()
+
     def test_trusted_rediscovery_accepts_a_signed_new_transport_generation(
         self,
     ) -> None:
@@ -1004,6 +1058,7 @@ class RuntimeClusterOperationTests(unittest.TestCase):
                 root_public_key=peer_identity.root_public_key,
                 transport_generation=1,
             )
+            before = runtime.pairing.snapshot()
             fingerprint = "transport-two"
             candidate = DiscoveredNodeCandidate(
                 stable_id=peer_id.value,
@@ -1026,6 +1081,8 @@ class RuntimeClusterOperationTests(unittest.TestCase):
             runtime._on_discovery(1, "candidate", candidate)
 
             self.assertEqual(runtime.peers, (candidate,))
+            self.assertEqual(runtime.pairing.snapshot(), before)
+            self.assertEqual(runtime.pairing.trusted[peer_id].transport_generation, 1)
             runtime.shutdown()
 
     def test_discovery_loss_does_not_erase_trust_or_membership(self) -> None:

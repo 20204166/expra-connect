@@ -195,7 +195,7 @@ class PairingTests(unittest.TestCase):
             ),
             RelationshipState.IDENTITY_CONFLICT,
         )
-        # A different root is a hard identity conflict.
+        # A conflicting root remains a hard identity conflict even on the pin.
         other = NodeIdentity.create(NodeId("peer-b"))
         self.assertIs(
             manager.classify_trusted_candidate(
@@ -204,6 +204,75 @@ class PairingTests(unittest.TestCase):
                 candidate_transport_fingerprint="tls-old",
                 candidate_transport_generation=1,
                 candidate_transport_proof=other.sign_transport_proof(1, "tls-old"),
+            ),
+            RelationshipState.IDENTITY_CONFLICT,
+        )
+
+    def test_stale_but_valid_transport_proof_requires_explicit_repair(self) -> None:
+        peer_identity = NodeIdentity.create(NodeId("peer-b"))
+        peer = peer_identity.node_id
+        manager = PairingManager(NodeId("peer-a"))
+        manager.trusted[peer] = TrustedPeer(
+            peer,
+            "t" * 64,
+            frozenset(),
+            root_public_key=peer_identity.root_public_key,
+            transport_fingerprint="tls-old",
+            transport_generation=4,
+        )
+
+        self.assertIs(
+            manager.classify_trusted_candidate(
+                peer,
+                candidate_root_public_key=peer_identity.root_public_key,
+                candidate_transport_fingerprint="tls-stale",
+                candidate_transport_generation=4,
+                candidate_transport_proof=peer_identity.sign_transport_proof(
+                    4, "tls-stale"
+                ),
+            ),
+            RelationshipState.REPAIR_REQUIRED,
+        )
+
+    def test_trusted_candidate_without_stored_root_conflicts_even_on_same_pin(
+        self,
+    ) -> None:
+        peer_identity = NodeIdentity.create(NodeId("peer-b"))
+        peer = peer_identity.node_id
+        manager = PairingManager(NodeId("peer-a"))
+        manager.trusted[peer] = TrustedPeer(
+            peer,
+            "t" * 64,
+            frozenset(),
+            transport_fingerprint="tls-pinned",
+            transport_generation=1,
+        )
+
+        self.assertIs(
+            manager.classify_trusted_candidate(
+                peer,
+                candidate_root_public_key=peer_identity.root_public_key,
+                candidate_transport_fingerprint="tls-pinned",
+                candidate_transport_generation=1,
+                candidate_transport_proof=peer_identity.sign_transport_proof(
+                    1, "tls-pinned"
+                ),
+            ),
+            RelationshipState.IDENTITY_CONFLICT,
+        )
+
+    def test_untrusted_candidate_node_id_mismatch_conflicts(self) -> None:
+        peer = NodeId("peer-b")
+        manager = PairingManager(NodeId("peer-a"))
+
+        self.assertIs(
+            manager.classify_trusted_candidate(
+                peer,
+                candidate_node_id=NodeId("other-peer"),
+                candidate_root_public_key=None,
+                candidate_transport_fingerprint=None,
+                candidate_transport_generation=None,
+                candidate_transport_proof=None,
             ),
             RelationshipState.IDENTITY_CONFLICT,
         )
@@ -233,6 +302,28 @@ class PairingTests(unittest.TestCase):
                 transport_proof=proof,
             )
 
+        self.assertTrue(
+            candidate_transport_generation_allowed(
+                trusted,
+                transport_fingerprint="tls-old",
+                transport_generation=None,
+                transport_proof=None,
+            )
+        )
+        unpinned = TrustedPeer(
+            identity.node_id,
+            "t" * 64,
+            frozenset(),
+            root_public_key=identity.root_public_key,
+        )
+        self.assertTrue(
+            candidate_transport_generation_allowed(
+                unpinned,
+                transport_fingerprint="tls-new",
+                transport_generation=None,
+                transport_proof=None,
+            )
+        )
         self.assertTrue(allowed(4, identity.sign_transport_proof(4, "tls-new")))
         self.assertFalse(allowed(3, identity.sign_transport_proof(3, "tls-new")))
         self.assertFalse(allowed(4, "forged"))

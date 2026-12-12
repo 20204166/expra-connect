@@ -7,11 +7,15 @@ from dataclasses import asdict
 from hashlib import sha256
 from typing import Any
 
+from ..discovery.models import DiscoveredNodeCandidate
 from ..identity import NodeId, node_identity_fingerprint
+from ..identity.continuity import (
+    ContinuityStatus,
+    evaluate_identity_continuity,
+)
 from ..pairing.manager import (
     PairingManager,
     TrustedPeer,
-    candidate_transport_generation_allowed,
 )
 
 
@@ -87,19 +91,33 @@ def _candidate_root_matches(trusted: TrustedPeer | None, candidate: Any) -> bool
     return bool(trusted.root_public_key == candidate.root_public_key)
 
 
-def _transport_continuity(trusted: TrustedPeer | None, candidate: Any) -> str:
+def _transport_continuity(
+    trusted: TrustedPeer | None, candidate: DiscoveredNodeCandidate | None
+) -> str:
     if trusted is None:
         return "no_stored_trust"
     if candidate is None:
         return "no_candidate"
     if candidate.transport_fingerprint == trusted.transport_fingerprint:
         return "same_generation"
-    if candidate_transport_generation_allowed(
-        trusted,
-        transport_fingerprint=candidate.transport_fingerprint,
-        transport_generation=candidate.transport_generation,
-        transport_proof=candidate.transport_proof,
-    ):
+    if trusted.transport_fingerprint is None:
+        return "rotation_proven"
+    try:
+        candidate_node_id = NodeId(candidate.stable_id)
+    except ValueError:
+        return "unproven"
+    decision = evaluate_identity_continuity(
+        peer_id=trusted.peer_id,
+        stored_root_public_key=trusted.root_public_key,
+        stored_transport_fingerprint=trusted.transport_fingerprint,
+        stored_transport_generation=trusted.transport_generation,
+        candidate_node_id=candidate_node_id,
+        candidate_root_public_key=candidate.root_public_key,
+        candidate_transport_fingerprint=candidate.transport_fingerprint,
+        candidate_transport_generation=candidate.transport_generation,
+        candidate_transport_proof=candidate.transport_proof,
+    )
+    if decision.status is ContinuityStatus.VALID_ROTATION:
         return "rotation_proven"
     return "unproven"
 

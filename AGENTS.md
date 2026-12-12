@@ -8,17 +8,17 @@ The active specialized skill retains its workflow and may add stricter domain ru
 
 This is prompt-level enforcement: OpenCode V2 has no declarative skill-dependency or guaranteed auto-load mechanism. Do not claim that loading is technically enforced by configuration.
 
-Expra Connect is a headless connection library. Do not add Tk, scanner,
-hardware, game-engine, or streaming dependencies. Keep discovery, pairing,
-authentication, authorization, connection, sharing, and cluster membership as
-separate axes.
+Expra Connect is an independent, application-agnostic headless connection
+library. Do not add Tk, scanner, hardware, game-engine, or streaming dependencies.
+Keep discovery, pairing, authentication, authorization, connection, sharing,
+and cluster membership as separate axes.
 
-Before changing extracted behavior, inspect the corresponding mature
-implementation under `/home/btn17/Downloads/exp` and adapt its lifecycle,
-security boundaries, persistence ordering, and edge-case semantics. Reuse the
-proven mechanism; change only application-specific inputs and host callbacks.
-For runtime, discovery, or pairing changes, compare both implementations and
-add a regression test for any behavior carried across.
+Use the current checkout, its regression tests, and documented contracts as the
+compatibility baseline. External repositories may be consulted as optional
+references, but their availability or differences must never block development
+or override current local evidence. For runtime, discovery, or pairing changes,
+trace local owners, callers, and security boundaries, then add regression tests
+for the behavior being preserved.
 
 Never log private keys, HMAC secrets, invitation material, or fencing-token
 values. A token's presence may be recorded, never its value. Do not weaken

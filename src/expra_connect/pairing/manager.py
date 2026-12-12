@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from enum import Enum
 
 from ..identity import NodeId, verify_transport_proof
+from ..identity.continuity import (
+    ContinuityStatus,
+    evaluate_identity_continuity,
+)
 
 # ``ping`` is retained as the legacy read-only operation used by the original
 # pairing API; network pairing uses ``read_state``.
@@ -151,23 +155,19 @@ def candidate_transport_generation_allowed(
     fingerprint = trusted.transport_fingerprint
     if fingerprint is None or transport_fingerprint == fingerprint:
         return True
-    generation = transport_generation
-    return bool(
-        trusted.root_public_key
-        and generation is not None
-        and (
-            trusted.transport_generation is None
-            or generation > trusted.transport_generation
-        )
-        and transport_proof
-        and verify_transport_proof(
-            trusted.peer_id if isinstance(trusted, TrustedPeer) else trusted.caller_id,
-            trusted.root_public_key,
-            generation,
-            transport_fingerprint or "",
-            transport_proof,
-        )
+    peer_id = trusted.peer_id if isinstance(trusted, TrustedPeer) else trusted.caller_id
+    decision = evaluate_identity_continuity(
+        peer_id=peer_id,
+        stored_root_public_key=trusted.root_public_key,
+        stored_transport_fingerprint=fingerprint,
+        stored_transport_generation=trusted.transport_generation,
+        candidate_node_id=peer_id,
+        candidate_root_public_key=None,
+        candidate_transport_fingerprint=transport_fingerprint,
+        candidate_transport_generation=transport_generation,
+        candidate_transport_proof=transport_proof,
     )
+    return decision.status is ContinuityStatus.VALID_ROTATION
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +431,7 @@ class PairingManager:
         self,
         peer_id: NodeId,
         *,
+        candidate_node_id: NodeId | None = None,
         candidate_root_public_key: str | None,
         candidate_transport_fingerprint: str | None,
         candidate_transport_generation: int | None,
@@ -442,48 +443,43 @@ class PairingManager:
         possession of it. Identity is never trusted merely because the request
         claims the same ``NodeId`` or root string.
         """
+        advertised_node_id = peer_id if candidate_node_id is None else candidate_node_id
         trusted = self.trusted.get(peer_id)
+        decision = evaluate_identity_continuity(
+            peer_id=peer_id,
+            stored_root_public_key=(trusted.root_public_key if trusted else None),
+            stored_transport_fingerprint=(
+                trusted.transport_fingerprint if trusted else None
+            ),
+            stored_transport_generation=(
+                trusted.transport_generation if trusted else None
+            ),
+            candidate_node_id=advertised_node_id,
+            candidate_root_public_key=candidate_root_public_key,
+            candidate_transport_fingerprint=candidate_transport_fingerprint,
+            candidate_transport_generation=candidate_transport_generation,
+            candidate_transport_proof=candidate_transport_proof,
+        )
         if trusted is None:
+            if decision.status is ContinuityStatus.IDENTITY_CONFLICT:
+                return RelationshipState.IDENTITY_CONFLICT
             return self.relationship(peer_id)
         if not trusted.root_public_key:
             # Legacy trust without root material cannot prove continuity.
             return RelationshipState.IDENTITY_CONFLICT
         if candidate_root_public_key != trusted.root_public_key:
             return RelationshipState.IDENTITY_CONFLICT
-        proven = bool(
-            candidate_transport_generation is not None
-            and candidate_transport_proof
-            and candidate_transport_fingerprint
-            and verify_transport_proof(
-                peer_id,
-                trusted.root_public_key,
-                candidate_transport_generation,
-                candidate_transport_fingerprint,
-                candidate_transport_proof,
-            )
-        )
-        if candidate_transport_fingerprint == trusted.transport_fingerprint:
+
+        if decision.status in {
+            ContinuityStatus.RECOGNIZED,
+            ContinuityStatus.VALID_ROTATION,
+        }:
             return (
                 RelationshipState.REPAIR_REQUIRED
                 if self._auth_broken.get(peer_id)
                 else RelationshipState.OUTBOUND_TRUSTED
             )
-        rotation = bool(
-            proven
-            and (
-                trusted.transport_generation is None
-                or candidate_transport_generation is not None
-                and candidate_transport_generation > trusted.transport_generation
-            )
-        )
-        if rotation:
-            return (
-                RelationshipState.REPAIR_REQUIRED
-                if self._auth_broken.get(peer_id)
-                else RelationshipState.OUTBOUND_TRUSTED
-            )
-        if proven:
-            # Same identity proven, but the binding is stale or reused.
+        if decision.status is ContinuityStatus.REPAIR_REQUIRED:
             return RelationshipState.REPAIR_REQUIRED
         return RelationshipState.IDENTITY_CONFLICT
 

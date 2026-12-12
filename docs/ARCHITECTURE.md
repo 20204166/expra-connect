@@ -20,6 +20,7 @@ topology state, not a transport state.
 | --- | --- | --- |
 | Stable logical identifier | `identity/` | `identity/__init__.py` owns `NodeId` and proof mechanisms; `NodeId` is public and non-secret |
 | Canonical device cryptographic root | `identity/device_identity.py` | Bridges metadata in `device_identity.yaml` to private material in `device_identity.msgpack` |
+| Candidate identity continuity policy | `identity/continuity.py` | Pure typed evaluation of NodeId, stored root, and transport-generation claims; consumers retain their own actions |
 | Best-effort hardware anomaly evidence | `identity/device_hardware.py` | Normalizes local identifiers and persists only a domain-separated digest and source presence |
 | Network compatibility identity | `identity/` | Bridges metadata in `identity.yaml` to HMAC/root private material in `identity.msgpack` |
 | TLS generation lifecycle | `identity/transport_generation.py`, `transport/tls_material.py` | Manages generation continuity without changing `NodeId`; identity owns proof signing and verification |
@@ -92,6 +93,16 @@ key are in `identity.msgpack`. Those compatibility APIs use the same persisted
 root; they do not define a second device key. Transport generation lifecycle
 remains owned by `TransportGenerationManager`.
 
+`ConnectRuntime.device_identity` exposes the secret-free `DeviceIdentityView`
+for applications; `ConnectRuntime.identity` retains its existing
+`NodeIdentity` compatibility and protocol role. The shared continuity evaluator
+does not create trust or mutate state: pairing retains its strict stored-root
+match and repair policy, discovery treats accepted candidates as untrusted
+routes, and connection management owns authenticated outcomes and persisted
+transport-generation acceptance. `node_identity_fingerprint()` is derived from
+the `NodeId`; it is not the Ed25519 root fingerprint. Local hardware hints
+remain non-authoritative anomaly evidence.
+
 Existing device files are migrated to the authoritative root without rewriting
 trust, transport, or cluster state. A successfully adopted profile records
 `device_identity_expected` in `identity.yaml`; later loss of
@@ -126,7 +137,9 @@ restarts the listener, and rolls back if the replacement listener cannot start.
 Discovery advertisements and authenticated hello responses carry the root key,
 generation, fingerprint, and proof. A trusted peer may advance only to a
 root-verified newer generation, and the accepted generation is persisted after
-successful reconnect.
+successful reconnect. Discovery does not commit a rotation; pairing still
+requires exact stored-root continuity, while unchanged transport pins retain
+their existing context-specific handling.
 
 Logical sessions are separate from sockets. Every replacement connection still
 passes TLS pinning, HMAC authentication, identity validation, and authorization;

@@ -498,9 +498,57 @@ class PeerLifecycleTests(unittest.TestCase):
             nodes = _Pair(directory)
             try:
                 nodes.observe()
+                self.assertEqual(
+                    nodes.first.pairing_diagnostics(nodes.peer)["identity"][
+                        "transport_continuity"
+                    ],
+                    "no_stored_trust",
+                )
                 nodes.first.pair_peer(nodes.peer)
                 assert nodes.first.pairing is not None
                 secret = nodes.first.pairing.trusted[nodes.peer].secret
+
+                self.assertEqual(
+                    nodes.first.pairing_diagnostics(nodes.peer)["identity"][
+                        "transport_continuity"
+                    ],
+                    "same_generation",
+                )
+                assert nodes.second.identity is not None
+                current = nodes.first._peers[nodes.peer.value]
+                nodes.first._peers[nodes.peer.value] = replace(
+                    current,
+                    transport_fingerprint="next-tls",
+                    transport_generation=2,
+                    transport_proof=nodes.second.identity.sign_transport_proof(
+                        2, "next-tls"
+                    ),
+                )
+                self.assertEqual(
+                    nodes.first.pairing_diagnostics(nodes.peer)["identity"][
+                        "transport_continuity"
+                    ],
+                    "rotation_proven",
+                )
+                nodes.first._peers[nodes.peer.value] = replace(
+                    nodes.first._peers[nodes.peer.value],
+                    transport_fingerprint="unproven-tls",
+                    transport_generation=3,
+                    transport_proof="not-a-proof",
+                )
+                self.assertEqual(
+                    nodes.first.pairing_diagnostics(nodes.peer)["identity"][
+                        "transport_continuity"
+                    ],
+                    "unproven",
+                )
+                nodes.first._peers.pop(nodes.peer.value)
+                self.assertEqual(
+                    nodes.first.pairing_diagnostics(nodes.peer)["identity"][
+                        "transport_continuity"
+                    ],
+                    "no_candidate",
+                )
 
                 first = nodes.first.pairing_diagnostics(nodes.peer)
                 second = nodes.first.pairing_diagnostics(nodes.peer)

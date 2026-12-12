@@ -12,9 +12,13 @@ from typing import Any, cast
 from ..discovery.candidates import endpoint_rank
 from ..discovery.models import DiscoveredNodeCandidate, EndpointCandidate
 from ..identity import NodeId
+from ..identity.continuity import (
+    ContinuityStatus,
+    evaluate_identity_continuity,
+)
 from ..nodes.registry import NodeRegistry
 from ..observability import ObservabilityWatcher, ObservationToken
-from ..pairing.manager import PairingManager, candidate_transport_generation_allowed
+from ..pairing.manager import PairingManager
 from ..remote.provider import AuthenticatedNodeProvider
 from ..remote.wire_protocol import (
     RemoteAuthError,
@@ -115,11 +119,21 @@ class ConnectionManager:
             )
             if not endpoints:
                 raise ConnectionError("peer has no connectable endpoint")
-            if not candidate_transport_generation_allowed(
-                trusted,
-                transport_fingerprint=candidate.transport_fingerprint,
-                transport_generation=candidate.transport_generation,
-                transport_proof=candidate.transport_proof,
+            route_decision = evaluate_identity_continuity(
+                peer_id=peer_id,
+                stored_root_public_key=trusted.root_public_key,
+                stored_transport_fingerprint=trusted.transport_fingerprint,
+                stored_transport_generation=trusted.transport_generation,
+                candidate_node_id=peer_id,
+                candidate_root_public_key=candidate.root_public_key,
+                candidate_transport_fingerprint=candidate.transport_fingerprint,
+                candidate_transport_generation=candidate.transport_generation,
+                candidate_transport_proof=candidate.transport_proof,
+            )
+            if not (
+                trusted.transport_fingerprint is None
+                or candidate.transport_fingerprint == trusted.transport_fingerprint
+                or route_decision.status is ContinuityStatus.VALID_ROTATION
             ):
                 self._registry.observe(peer_id, frozenset())
                 self._set_state(
@@ -179,7 +193,7 @@ class ConnectionManager:
                         **provider_kwargs,
                     )
                     hello = provider.hello()
-                    self._validate_hello_generation(trusted, candidate, hello)
+                    self._validate_hello_generation(peer_id, trusted, candidate, hello)
                     capabilities = parse_hello_capabilities(hello)
                     self._record_generation(peer_id, trusted, candidate)
                     self._pairing.mark_auth_ok(peer_id)
@@ -292,6 +306,7 @@ class ConnectionManager:
 
     @staticmethod
     def _validate_hello_generation(
+        peer_id: NodeId,
         trusted: Any,
         candidate: DiscoveredNodeCandidate,
         hello: dict[str, Any],
@@ -310,14 +325,24 @@ class ConnectionManager:
             expected = getattr(candidate, field)
             if expected is not None and hello.get(field) != expected:
                 raise RemoteAuthError("hello transport continuity does not match route")
-        if candidate.transport_fingerprint == trusted.transport_fingerprint:
-            return
-        if not candidate_transport_generation_allowed(
-            trusted,
-            transport_fingerprint=candidate.transport_fingerprint,
-            transport_generation=candidate.transport_generation,
-            transport_proof=candidate.transport_proof,
+
+        decision = evaluate_identity_continuity(
+            peer_id=peer_id,
+            stored_root_public_key=trusted.root_public_key,
+            stored_transport_fingerprint=trusted.transport_fingerprint,
+            stored_transport_generation=trusted.transport_generation,
+            candidate_node_id=peer_id,
+            candidate_root_public_key=hello.get("root_public_key"),
+            candidate_transport_fingerprint=hello.get("transport_fingerprint"),
+            candidate_transport_generation=hello.get("transport_generation"),
+            candidate_transport_proof=hello.get("transport_proof"),
+        )
+        if (
+            trusted.transport_fingerprint is None
+            or candidate.transport_fingerprint == trusted.transport_fingerprint
         ):
+            return
+        if decision.status is not ContinuityStatus.VALID_ROTATION:
             raise RemoteAuthError("transport continuity proof is invalid")
 
     def _record_generation(
