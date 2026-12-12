@@ -39,6 +39,11 @@ Never let one substitute for another.
 - `pairing.py` owns directional `TrustedPeer` (outbound) and `PeerGrant`
   (inbound). An inbound grant never implies outbound trust. Pairing never creates
   connection or cluster membership.
+- `runtime/trust_transitions.py` coordinates mutation ordering and stale-work
+  fencing only; `PairingManager` remains the trust authority. Never hold its
+  commit lock over network I/O or approval callbacks. Trust-file commits are
+  independent of cluster persistence; failed revoke restores pairing state but
+  leaves ephemeral sharing grants cleared.
 - Authorization is checked before session use and re-checked after a handler
   runs; a stale session or changed grant must not publish a result.
 
